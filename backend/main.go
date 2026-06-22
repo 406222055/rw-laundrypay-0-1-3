@@ -15,12 +15,17 @@ import (
 )
 
 const (
-	address        = "127.0.0.1:3318"
-	dataDir        = "data"
-	ordersFile     = "data/orders.json"
-	refundsFile    = "data/refunds.json"
-	maxDistanceKM  = 30
-	minCustomerLen = 2
+	address          = "127.0.0.1:3318"
+	dataDir          = "data"
+	ordersFile       = "data/orders.json"
+	refundsFile      = "data/refunds.json"
+	maxDistanceKM    = 30
+	minCustomerLen   = 2
+	maxQuantity      = 10000
+	maxLineItems     = 100
+	maxDecimalPlaces = 2
+	maxTotalAmount   = 1000000
+	refundMaxDecimal = 2
 )
 
 type ServiceItem struct {
@@ -122,9 +127,10 @@ type ProcessRefundRequest struct {
 
 type OrderResponse struct {
 	Order
-	RefundStatus string   `json:"refundStatus"`
-	RefundAmount float64  `json:"refundAmount"`
-	Refunds      []Refund `json:"refunds,omitempty"`
+	RefundStatus          string   `json:"refundStatus"`
+	ConfirmedRefundAmount float64  `json:"confirmedRefundAmount"`
+	RemainingAmount       float64  `json:"remainingAmount"`
+	Refunds               []Refund `json:"refunds,omitempty"`
 }
 
 type TodayStats struct {
@@ -178,6 +184,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rules", handleRules)
 	mux.HandleFunc("/api/orders", store.handleOrders)
+	mux.HandleFunc("/api/orders/preview", store.handleOrderPreview)
 	mux.HandleFunc("/api/orders/", store.handleOrderByID)
 	mux.HandleFunc("/api/refunds", store.handleRefunds)
 	mux.HandleFunc("/api/refunds/", store.handleRefundByID)
@@ -196,6 +203,24 @@ func handleRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rules)
+}
+
+func (s *Store) handleOrderPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req CreateOrderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求体不是有效 JSON")
+		return
+	}
+	pricing, err := calculatePrice(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, pricing)
 }
 
 func (s *Store) handleOrders(w http.ResponseWriter, r *http.Request) {
@@ -360,7 +385,12 @@ func (s *Store) create(req CreateOrderRequest) (OrderResponse, error) {
 	if err := s.saveOrdersLocked(); err != nil {
 		return OrderResponse{}, err
 	}
-	return OrderResponse{Order: order, RefundStatus: "none"}, nil
+	return OrderResponse{
+		Order:                 order,
+		RefundStatus:          "none",
+		ConfirmedRefundAmount: 0,
+		RemainingAmount:       order.Pricing.TotalAmount,
+	}, nil
 }
 
 func (s *Store) list(status string) []OrderResponse {
@@ -375,12 +405,17 @@ func (s *Store) list(status string) []OrderResponse {
 			continue
 		}
 		resp := OrderResponse{Order: order}
-		if rf, ok := refundMap[order.ID]; ok {
-			resp.RefundStatus = rf.Status
-			resp.RefundAmount = rf.Amount
+		if summary, ok := refundMap[order.ID]; ok {
+			resp.RefundStatus = summary.Status
+			resp.ConfirmedRefundAmount = summary.ConfirmedRefundAmount
 		} else {
 			resp.RefundStatus = "none"
 		}
+		remaining := round2(order.Pricing.TotalAmount - resp.ConfirmedRefundAmount)
+		if remaining < 0 {
+			remaining = 0
+		}
+		resp.RemainingAmount = remaining
 		result = append(result, resp)
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -397,8 +432,7 @@ func (s *Store) getOrderByID(id string) (OrderResponse, error) {
 		if order.ID != id {
 			continue
 		}
-		resp := OrderResponse{Order: order, RefundStatus: "none"}
-		var orderRefunds []Refund
+		orderRefunds := make([]Refund, 0)
 		for _, rf := range s.refunds {
 			if rf.OrderID == id {
 				orderRefunds = append(orderRefunds, rf)
@@ -407,11 +441,27 @@ func (s *Store) getOrderByID(id string) (OrderResponse, error) {
 		sort.Slice(orderRefunds, func(i, j int) bool {
 			return orderRefunds[i].CreatedAt > orderRefunds[j].CreatedAt
 		})
-		resp.Refunds = orderRefunds
+
+		confirmedTotal := 0.0
+		for _, rf := range orderRefunds {
+			if rf.Status == "已确认" {
+				confirmedTotal = round2(confirmedTotal + rf.Amount)
+			}
+		}
+		remaining := round2(order.Pricing.TotalAmount - confirmedTotal)
+		if remaining < 0 {
+			remaining = 0
+		}
+
+		resp := OrderResponse{
+			Order:                 order,
+			RefundStatus:          "none",
+			ConfirmedRefundAmount: confirmedTotal,
+			RemainingAmount:       remaining,
+			Refunds:               orderRefunds,
+		}
 		if len(orderRefunds) > 0 {
-			latest := orderRefunds[0]
-			resp.RefundStatus = latest.Status
-			resp.RefundAmount = latest.Amount
+			resp.RefundStatus = orderRefunds[0].Status
 		}
 		return resp, nil
 	}
@@ -445,13 +495,34 @@ func (s *Store) updateStatus(id string, req UpdateStatusRequest) (OrderResponse,
 		if err := s.saveOrdersLocked(); err != nil {
 			return OrderResponse{}, err
 		}
-		resp := OrderResponse{Order: s.orders[i], RefundStatus: "none"}
-		for j := len(s.refunds) - 1; j >= 0; j-- {
-			if s.refunds[j].OrderID == id {
-				resp.RefundStatus = s.refunds[j].Status
-				resp.RefundAmount = s.refunds[j].Amount
-				break
+		orderRefunds := make([]Refund, 0)
+		for _, rf := range s.refunds {
+			if rf.OrderID == id {
+				orderRefunds = append(orderRefunds, rf)
 			}
+		}
+		sort.Slice(orderRefunds, func(i, j int) bool {
+			return orderRefunds[i].CreatedAt > orderRefunds[j].CreatedAt
+		})
+		confirmedTotal := 0.0
+		for _, rf := range orderRefunds {
+			if rf.Status == "已确认" {
+				confirmedTotal = round2(confirmedTotal + rf.Amount)
+			}
+		}
+		remaining := round2(s.orders[i].Pricing.TotalAmount - confirmedTotal)
+		if remaining < 0 {
+			remaining = 0
+		}
+		resp := OrderResponse{
+			Order:                 s.orders[i],
+			RefundStatus:          "none",
+			ConfirmedRefundAmount: confirmedTotal,
+			RemainingAmount:       remaining,
+			Refunds:               orderRefunds,
+		}
+		if len(orderRefunds) > 0 {
+			resp.RefundStatus = orderRefunds[0].Status
 		}
 		return resp, nil
 	}
@@ -467,7 +538,11 @@ func (s *Store) createRefund(req CreateRefundRequest) (Refund, error) {
 	if reason == "" {
 		return Refund{}, errors.New("退款原因不能为空")
 	}
-	if req.Amount <= 0 {
+	if math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) {
+		return Refund{}, errors.New("退款金额不是有效数值")
+	}
+	amount := round2(req.Amount)
+	if amount <= 0 {
 		return Refund{}, errors.New("退款金额必须大于 0")
 	}
 
@@ -487,9 +562,21 @@ func (s *Store) createRefund(req CreateRefundRequest) (Refund, error) {
 	if targetOrder.Status != "已完成" {
 		return Refund{}, errors.New("只有已完成的订单才能申请退款")
 	}
-	if round2(req.Amount) > targetOrder.Pricing.TotalAmount {
-		return Refund{}, fmt.Errorf("退款金额不能超过订单金额 ¥%.2f", targetOrder.Pricing.TotalAmount)
+
+	var confirmedRefundTotal float64
+	for _, rf := range s.refunds {
+		if rf.OrderID == orderID && rf.Status == "已确认" {
+			confirmedRefundTotal = round2(confirmedRefundTotal + rf.Amount)
+		}
 	}
+	remainingAmount := round2(targetOrder.Pricing.TotalAmount - confirmedRefundTotal)
+	if remainingAmount <= 0 {
+		return Refund{}, errors.New("该订单已全额退款，无法再申请")
+	}
+	if amount > remainingAmount {
+		return Refund{}, fmt.Errorf("退款金额不能超过可退款余额 ¥%.2f", remainingAmount)
+	}
+
 	for _, rf := range s.refunds {
 		if rf.OrderID == orderID && rf.Status == "待处理" {
 			return Refund{}, errors.New("该订单已存在待处理的退款申请")
@@ -501,7 +588,7 @@ func (s *Store) createRefund(req CreateRefundRequest) (Refund, error) {
 	refund := Refund{
 		ID:        fmt.Sprintf("RF%06d", s.nextRefundID),
 		OrderID:   orderID,
-		Amount:    round2(req.Amount),
+		Amount:    amount,
 		Reason:    reason,
 		Status:    "待处理",
 		CreatedAt: now,
@@ -606,12 +693,35 @@ func (s *Store) computeTodayStats() TodayStats {
 	}
 }
 
-func (s *Store) buildRefundMapLocked() map[string]Refund {
-	m := make(map[string]Refund)
+type orderRefundSummary struct {
+	Status                string
+	ConfirmedRefundAmount float64
+}
+
+func (s *Store) buildRefundMapLocked() map[string]orderRefundSummary {
+	type refundAgg struct {
+		latest    Refund
+		confirmed float64
+	}
+	agg := make(map[string]*refundAgg)
 	for _, rf := range s.refunds {
-		existing, ok := m[rf.OrderID]
-		if !ok || rf.CreatedAt > existing.CreatedAt {
-			m[rf.OrderID] = rf
+		a, ok := agg[rf.OrderID]
+		if !ok {
+			a = &refundAgg{latest: rf}
+			agg[rf.OrderID] = a
+		}
+		if rf.CreatedAt > a.latest.CreatedAt {
+			a.latest = rf
+		}
+		if rf.Status == "已确认" {
+			a.confirmed = round2(a.confirmed + rf.Amount)
+		}
+	}
+	m := make(map[string]orderRefundSummary)
+	for id, a := range agg {
+		m[id] = orderRefundSummary{
+			Status:                a.latest.Status,
+			ConfirmedRefundAmount: a.confirmed,
 		}
 	}
 	return m
@@ -698,7 +808,10 @@ func validateOrder(req CreateOrderRequest) error {
 	if len([]rune(strings.TrimSpace(req.Address))) < 5 {
 		return errors.New("收送地址至少 5 个字符")
 	}
-	if req.DistanceKM <= 0 || req.DistanceKM > maxDistanceKM {
+	if math.IsNaN(req.DistanceKM) || math.IsInf(req.DistanceKM, 0) {
+		return errors.New("收送距离不是有效数值")
+	}
+	if req.DistanceKM <= 0 || round2(req.DistanceKM) > maxDistanceKM {
 		return fmt.Errorf("收送距离必须大于 0 且不超过 %d 公里", maxDistanceKM)
 	}
 	if strings.TrimSpace(req.PaymentMethod) == "" {
@@ -707,18 +820,37 @@ func validateOrder(req CreateOrderRequest) error {
 	if len(req.Items) == 0 {
 		return errors.New("至少选择一个洗涤项目")
 	}
+	if len(req.Items) > maxLineItems {
+		return fmt.Errorf("洗涤项目数量不能超过 %d", maxLineItems)
+	}
+	seen := make(map[string]bool)
 	for _, item := range req.Items {
-		if item.Quantity <= 0 {
+		if math.IsNaN(item.Quantity) || math.IsInf(item.Quantity, 0) {
+			return fmt.Errorf("洗涤项目数量不是有效数值")
+		}
+		qty := round2(item.Quantity)
+		if qty <= 0 {
 			return errors.New("洗涤项目数量必须大于 0")
+		}
+		if qty > maxQuantity {
+			return fmt.Errorf("洗涤项目数量不能超过 %d", maxQuantity)
 		}
 		if _, ok := itemRule(item.Code); !ok {
 			return fmt.Errorf("洗涤项目不存在：%s", item.Code)
 		}
+		if seen[item.Code] {
+			return fmt.Errorf("洗涤项目重复：%s", item.Code)
+		}
+		seen[item.Code] = true
 	}
 	return nil
 }
 
 func calculatePrice(req CreateOrderRequest) (PriceBreakdown, error) {
+	if err := validateOrder(req); err != nil {
+		return PriceBreakdown{}, err
+	}
+
 	lines := make([]PriceLine, 0, len(req.Items))
 	var subtotal float64
 	for _, item := range req.Items {
@@ -726,19 +858,26 @@ func calculatePrice(req CreateOrderRequest) (PriceBreakdown, error) {
 		if !ok {
 			return PriceBreakdown{}, fmt.Errorf("洗涤项目不存在：%s", item.Code)
 		}
-		amount := round2(rule.UnitPrice * item.Quantity)
-		subtotal += amount
+		if rule.UnitPrice < 0 {
+			return PriceBreakdown{}, fmt.Errorf("洗涤项目单价无效：%s", item.Code)
+		}
+		qty := round2(item.Quantity)
+		amount := round2(rule.UnitPrice * qty)
+		if amount < 0 {
+			return PriceBreakdown{}, fmt.Errorf("洗涤项目金额计算异常：%s", item.Code)
+		}
+		subtotal = round2(subtotal + amount)
 		lines = append(lines, PriceLine{
 			Code:      rule.Code,
 			Name:      rule.Name,
-			Quantity:  round2(item.Quantity),
+			Quantity:  qty,
 			Unit:      rule.Unit,
 			UnitPrice: rule.UnitPrice,
 			Amount:    amount,
 		})
 	}
 
-	extraDistance := math.Max(0, req.DistanceKM-rules.FreeDistanceKM)
+	extraDistance := math.Max(0, round2(req.DistanceKM)-rules.FreeDistanceKM)
 	pickupFee := rules.BasePickupFee + extraDistance*rules.ExtraKmFee
 	rushFee := 0.0
 	if req.Rush {
@@ -746,7 +885,15 @@ func calculatePrice(req CreateOrderRequest) (PriceBreakdown, error) {
 	}
 	subtotal = round2(subtotal)
 	pickupFee = round2(pickupFee)
+	rushFee = round2(rushFee)
 	total := round2(subtotal + pickupFee + rushFee)
+
+	if math.IsNaN(total) || math.IsInf(total, 0) || total < 0 {
+		return PriceBreakdown{}, errors.New("金额计算异常")
+	}
+	if total > maxTotalAmount {
+		return PriceBreakdown{}, fmt.Errorf("订单总金额超过上限 ¥%.2f", maxTotalAmount)
+	}
 
 	return PriceBreakdown{
 		Lines:       lines,

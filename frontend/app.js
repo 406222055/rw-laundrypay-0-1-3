@@ -18,6 +18,27 @@ const nextStatus = {
 };
 const refundStatuses = ["", "待处理", "已确认", "已驳回"];
 
+const BOUNDS = {
+  maxDistanceKm: 30,
+  maxQuantity: 10000,
+  maxLineItems: 100,
+  maxTotalAmount: 1000000,
+};
+
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function clamp(value, min, max) {
+  const n = Number(value) || 0;
+  if (Number.isNaN(n) || !Number.isFinite(n)) return min;
+  return Math.min(Math.max(n, min), max);
+}
+
+function money(n) {
+  return round2(n).toFixed(2);
+}
+
 const form = document.querySelector("#orderForm");
 const itemList = document.querySelector("#itemList");
 const priceLines = document.querySelector("#priceLines");
@@ -49,6 +70,7 @@ async function boot() {
   renderRules();
   renderFilters();
   renderRefundFilters();
+  attachNumericNormalizers();
   await Promise.all([loadOrders(), loadRefunds(), loadTodayStats()]);
   form.addEventListener("input", renderPrice);
   form.addEventListener("submit", createOrder);
@@ -66,6 +88,38 @@ async function boot() {
   orderDetailModal.addEventListener("click", (e) => {
     if (e.target === orderDetailModal) closeOrderDetail();
   });
+}
+
+function attachNumericNormalizers() {
+  const normalize = (input) => {
+    if (input.type !== "number") return;
+    const min = input.min === "" ? -Infinity : Number(input.min);
+    const max = input.max === "" ? Infinity : Number(input.max);
+    const step = input.step === "" || input.step === "any" ? 1 : Number(input.step);
+    const raw = Number(input.value);
+    if (input.value === "" || Number.isNaN(raw) || !Number.isFinite(raw)) {
+      return;
+    }
+    let clamped = clamp(raw, Number.isFinite(min) ? min : raw, Number.isFinite(max) ? max : raw);
+    if (Number.isFinite(step) && step > 0) {
+      const decimals = String(step).split(".")[1]?.length || 0;
+      clamped = Number(clamped.toFixed(decimals));
+    }
+    if (clamped !== raw) {
+      input.value = String(clamped);
+    }
+  };
+  document.addEventListener("input", (e) => {
+    if (e.target instanceof HTMLInputElement && e.target.type === "number") {
+      normalize(e.target);
+    }
+  });
+  document.addEventListener("blur", (e) => {
+    if (e.target instanceof HTMLInputElement && e.target.type === "number") {
+      normalize(e.target);
+      renderPrice();
+    }
+  }, true);
 }
 
 async function api(url, options = {}) {
@@ -161,18 +215,24 @@ async function loadTodayStats() {
 
 function readForm() {
   const data = new FormData(form);
+  const rawDistance = Number(data.get("distanceKm") || 0);
+  const distanceKm = round2(clamp(rawDistance, 0, BOUNDS.maxDistanceKm));
   const items = Array.from(itemList.querySelectorAll("input"))
-    .map((input) => ({
-      code: input.dataset.code,
-      quantity: Number(input.value || 0),
-    }))
+    .map((input) => {
+      const rawQty = Number(input.value || 0);
+      const quantity = round2(clamp(rawQty, 0, BOUNDS.maxQuantity));
+      return {
+        code: input.dataset.code,
+        quantity,
+      };
+    })
     .filter((item) => item.quantity > 0);
 
   return {
     customerName: data.get("customerName").trim(),
     phone: data.get("phone").trim(),
     address: data.get("address").trim(),
-    distanceKm: Number(data.get("distanceKm") || 0),
+    distanceKm,
     rush: data.get("rush") === "on",
     paymentMethod: data.get("paymentMethod"),
     items,
@@ -187,14 +247,14 @@ function renderPrice() {
   req.items.forEach((item) => {
     const rule = state.rules.items.find((entry) => entry.code === item.code);
     if (!rule) return;
-    const amount = rule.unitPrice * item.quantity;
-    subtotal += amount;
+    const amount = round2(rule.unitPrice * item.quantity);
+    subtotal = round2(subtotal + amount);
     lines.push(`<div class="line"><span>${rule.name} x ${item.quantity}${rule.unit}</span><strong>¥${money(amount)}</strong></div>`);
   });
-  const extraDistance = Math.max(0, req.distanceKm - state.rules.freeDistanceKm);
-  const pickupFee = state.rules.basePickupFee + extraDistance * state.rules.extraKmFee;
-  const rushFee = req.rush ? state.rules.rushFee : 0;
-  const total = subtotal + pickupFee + rushFee;
+  const extraDistance = Math.max(0, round2(req.distanceKm) - state.rules.freeDistanceKm);
+  const pickupFee = round2(state.rules.basePickupFee + extraDistance * state.rules.extraKmFee);
+  const rushFee = req.rush ? round2(state.rules.rushFee) : 0;
+  const total = round2(round2(subtotal + pickupFee) + rushFee);
 
   priceLines.innerHTML = [
     ...lines,
@@ -208,16 +268,24 @@ async function createOrder(event) {
   event.preventDefault();
   setMessage("");
   try {
+    const req = readForm();
+    const preview = await api("/api/orders/preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    if (!preview || typeof preview.totalAmount !== "number") {
+      throw new Error("价格预览失败");
+    }
     await api("/api/orders", {
       method: "POST",
-      body: JSON.stringify(readForm()),
+      body: JSON.stringify(req),
     });
     form.reset();
     itemList.querySelectorAll("input").forEach((input) => {
       input.value = "0";
     });
     renderPrice();
-    setMessage("订单已创建", true);
+    setMessage(`订单已创建，金额 ¥${money(preview.totalAmount)}`, true);
     await Promise.all([loadOrders(), loadTodayStats()]);
   } catch (error) {
     setMessage(error.message);
@@ -319,7 +387,10 @@ function renderOrderDetail(order) {
     `;
   }
 
-  const canRefund = order.status === "已完成" && (!order.refunds || !order.refunds.some((r) => r.status === "待处理"));
+  const canRefund =
+    order.status === "已完成" &&
+    round2(order.remainingAmount) > 0 &&
+    (!order.refunds || !order.refunds.some((r) => r.status === "待处理"));
   const refundBtn = canRefund
     ? `<button id="detailRefundBtn" class="primary" type="button">申请退款</button>`
     : "";
@@ -374,9 +445,11 @@ function renderOrderDetail(order) {
         ${items}
         <div class="line"><span>收送费</span><strong>¥${money(order.pricing.pickupFee)}</strong></div>
         ${order.rush ? `<div class="line"><span>加急费</span><strong>¥${money(order.pricing.rushFee)}</strong></div>` : ""}
+        <div class="line"><span>订单总额</span><strong>¥${money(order.pricing.totalAmount)}</strong></div>
+        ${order.confirmedRefundAmount > 0 ? `<div class="line"><span>已确认退款</span><strong class="refund-amount">-¥${money(order.confirmedRefundAmount)}</strong></div>` : ""}
         <div class="price-total">
-          <span>订单总额</span>
-          <strong>¥${money(order.pricing.totalAmount)}</strong>
+          <span>${order.confirmedRefundAmount > 0 ? "可退款余额" : "订单净额"}</span>
+          <strong>¥${money(order.remainingAmount)}</strong>
         </div>
       </div>
     </div>
@@ -403,9 +476,13 @@ function renderOrderDetail(order) {
 function openRefundModal(order) {
   rfOrderId.value = order.id;
   rfCustomer.value = order.customerName;
-  rfOrderAmount.value = `¥${money(order.pricing.totalAmount)}`;
+  const remaining = round2(order.remainingAmount);
+  rfOrderAmount.value = `订单总额 ¥${money(order.pricing.totalAmount)}，可退款余额 ¥${money(remaining)}`;
   rfAmount.value = "";
-  rfAmount.max = order.pricing.totalAmount;
+  rfAmount.min = "0.01";
+  rfAmount.max = String(remaining);
+  rfAmount.step = "0.01";
+  rfAmount.placeholder = `请输入 0.01 ~ ${money(remaining)}`;
   rfReason.value = "";
   setRefundMessage("");
   refundModal.hidden = false;
@@ -419,11 +496,20 @@ async function submitRefund(event) {
   event.preventDefault();
   setRefundMessage("");
   try {
+    const maxAmount = round2(Number(rfAmount.max) || 0);
+    const rawAmount = Number(rfAmount.value);
+    const amount = round2(clamp(rawAmount, 0.01, maxAmount));
+    if (amount <= 0) {
+      throw new Error("退款金额必须大于 0");
+    }
+    if (amount > maxAmount) {
+      throw new Error(`退款金额不能超过可退款余额 ¥${money(maxAmount)}`);
+    }
     await api("/api/refunds", {
       method: "POST",
       body: JSON.stringify({
         orderId: rfOrderId.value,
-        amount: Number(rfAmount.value),
+        amount,
         reason: rfReason.value.trim(),
       }),
     });
@@ -465,14 +551,16 @@ function renderOrders() {
       let refundBadge = "";
       if (order.refundStatus === "待处理") {
         refundBadge = `<span class="badge badge-refund-pending">退款中</span>`;
-      } else if (order.refundStatus === "已确认") {
-        refundBadge = `<span class="badge badge-refund-confirmed">已退款 ¥${money(order.refundAmount)}</span>`;
+      } else if (order.refundStatus === "已确认" && order.confirmedRefundAmount > 0) {
+        refundBadge = `<span class="badge badge-refund-confirmed">已退款 ¥${money(order.confirmedRefundAmount)}</span>`;
       } else if (order.refundStatus === "已驳回") {
         refundBadge = `<span class="badge badge-refund-rejected">退款驳回</span>`;
       }
 
       const refundBtn =
-        order.status === "已完成" && order.refundStatus !== "待处理"
+        order.status === "已完成" &&
+        order.refundStatus !== "待处理" &&
+        round2(order.remainingAmount) > 0
           ? `<button class="status-btn refund-btn" data-id="${order.id}" type="button">申请退款</button>`
           : "";
 
@@ -587,10 +675,6 @@ function setMessage(text, ok = false) {
 function setRefundMessage(text, ok = false) {
   refundMessage.textContent = text;
   refundMessage.classList.toggle("ok", ok);
-}
-
-function money(value) {
-  return Number(value || 0).toFixed(2);
 }
 
 function timeText(value) {

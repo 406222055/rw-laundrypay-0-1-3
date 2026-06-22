@@ -122,14 +122,16 @@ type ProcessRefundRequest struct {
 
 type OrderResponse struct {
 	Order
-	RefundStatus string  `json:"refundStatus"`
-	RefundAmount float64 `json:"refundAmount"`
+	RefundStatus string   `json:"refundStatus"`
+	RefundAmount float64  `json:"refundAmount"`
+	Refunds      []Refund `json:"refunds,omitempty"`
 }
 
 type TodayStats struct {
 	OrderCount      int     `json:"orderCount"`
 	TotalIncome     float64 `json:"totalIncome"`
 	RefundDeduction float64 `json:"refundDeduction"`
+	PendingRefund   float64 `json:"pendingRefund"`
 	NetIncome       float64 `json:"netIncome"`
 }
 
@@ -396,12 +398,20 @@ func (s *Store) getOrderByID(id string) (OrderResponse, error) {
 			continue
 		}
 		resp := OrderResponse{Order: order, RefundStatus: "none"}
-		for i := len(s.refunds) - 1; i >= 0; i-- {
-			if s.refunds[i].OrderID == id {
-				resp.RefundStatus = s.refunds[i].Status
-				resp.RefundAmount = s.refunds[i].Amount
-				break
+		var orderRefunds []Refund
+		for _, rf := range s.refunds {
+			if rf.OrderID == id {
+				orderRefunds = append(orderRefunds, rf)
 			}
+		}
+		sort.Slice(orderRefunds, func(i, j int) bool {
+			return orderRefunds[i].CreatedAt > orderRefunds[j].CreatedAt
+		})
+		resp.Refunds = orderRefunds
+		if len(orderRefunds) > 0 {
+			latest := orderRefunds[0]
+			resp.RefundStatus = latest.Status
+			resp.RefundAmount = latest.Amount
 		}
 		return resp, nil
 	}
@@ -574,18 +584,24 @@ func (s *Store) computeTodayStats() TodayStats {
 	}
 
 	var refundDeduction float64
+	var pendingRefund float64
 	for _, rf := range s.refunds {
 		if rf.Status == "已确认" && rf.ProcessedAt != "" && strings.HasPrefix(rf.ProcessedAt, today) {
 			refundDeduction += rf.Amount
+		}
+		if rf.Status == "待处理" && strings.HasPrefix(rf.CreatedAt, today) {
+			pendingRefund += rf.Amount
 		}
 	}
 
 	totalIncome = round2(totalIncome)
 	refundDeduction = round2(refundDeduction)
+	pendingRefund = round2(pendingRefund)
 	return TodayStats{
 		OrderCount:      orderCount,
 		TotalIncome:     totalIncome,
 		RefundDeduction: refundDeduction,
+		PendingRefund:   pendingRefund,
 		NetIncome:       round2(totalIncome - refundDeduction),
 	}
 }

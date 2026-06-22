@@ -25,6 +25,10 @@
           <span>退款扣减</span>
           <strong id="todayRefund">-¥0.00</strong>
         </div>
+        <div class="summary summary-info">
+          <span>待处理退款</span>
+          <strong id="todayPending">¥0.00</strong>
+        </div>
       </div>
     </header>
 
@@ -139,6 +143,16 @@
           <p id="refundMessage" class="message" aria-live="polite"></p>
           <button class="primary" type="submit">提交退款申请</button>
         </form>
+      </div>
+    </div>
+
+    <div id="orderDetailModal" class="modal-overlay" hidden>
+      <div class="modal modal-wide">
+        <div class="section-title">
+          <h2>订单详情</h2>
+          <button id="closeOrderDetailModal" type="button" class="modal-close">&times;</button>
+        </div>
+        <div id="orderDetailBody"></div>
       </div>
     </div>
 

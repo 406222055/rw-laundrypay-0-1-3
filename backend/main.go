@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,7 +16,9 @@ import (
 
 const (
 	address        = "127.0.0.1:3318"
-	dataFile       = "data/orders.json"
+	dataDir        = "data"
+	ordersFile     = "data/orders.json"
+	refundsFile    = "data/refunds.json"
 	maxDistanceKM  = 30
 	minCustomerLen = 2
 )
@@ -97,10 +98,47 @@ type Order struct {
 	UpdatedAt     string         `json:"updatedAt"`
 }
 
+type Refund struct {
+	ID          string  `json:"id"`
+	OrderID     string  `json:"orderId"`
+	Amount      float64 `json:"amount"`
+	Reason      string  `json:"reason"`
+	Status      string  `json:"status"`
+	CreatedAt   string  `json:"createdAt"`
+	ProcessedAt string  `json:"processedAt,omitempty"`
+	ProcessNote string  `json:"processNote,omitempty"`
+}
+
+type CreateRefundRequest struct {
+	OrderID string  `json:"orderId"`
+	Amount  float64 `json:"amount"`
+	Reason  string  `json:"reason"`
+}
+
+type ProcessRefundRequest struct {
+	Status string `json:"status"`
+	Note   string `json:"note"`
+}
+
+type OrderResponse struct {
+	Order
+	RefundStatus string  `json:"refundStatus"`
+	RefundAmount float64 `json:"refundAmount"`
+}
+
+type TodayStats struct {
+	OrderCount      int     `json:"orderCount"`
+	TotalIncome     float64 `json:"totalIncome"`
+	RefundDeduction float64 `json:"refundDeduction"`
+	NetIncome       float64 `json:"netIncome"`
+}
+
 type Store struct {
-	mu     sync.Mutex
-	orders []Order
-	nextID int
+	mu           sync.Mutex
+	orders       []Order
+	refunds      []Refund
+	nextID       int
+	nextRefundID int
 }
 
 var (
@@ -132,13 +170,16 @@ var (
 func main() {
 	store := &Store{}
 	if err := store.load(); err != nil {
-		log.Fatalf("load orders: %v", err)
+		log.Fatalf("load data: %v", err)
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rules", handleRules)
 	mux.HandleFunc("/api/orders", store.handleOrders)
 	mux.HandleFunc("/api/orders/", store.handleOrderByID)
+	mux.HandleFunc("/api/refunds", store.handleRefunds)
+	mux.HandleFunc("/api/refunds/", store.handleRefundByID)
+	mux.HandleFunc("/api/stats/today", store.handleTodayStats)
 	mux.Handle("/", http.FileServer(http.Dir("../frontend")))
 
 	log.Printf("rw-laundrypay listening on http://%s", address)
@@ -181,20 +222,85 @@ func (s *Store) handleOrders(w http.ResponseWriter, r *http.Request) {
 func (s *Store) handleOrderByID(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/orders/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	if len(parts) != 2 || parts[1] != "status" {
+	id := parts[0]
+
+	switch {
+	case len(parts) == 1 && r.Method == http.MethodGet:
+		resp, err := s.getOrderByID(id)
+		if err != nil {
+			code := http.StatusNotFound
+			if !errors.Is(err, os.ErrNotExist) {
+				code = http.StatusBadRequest
+			}
+			writeError(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case len(parts) == 2 && parts[1] == "status" && r.Method == http.MethodPatch:
+		var req UpdateStatusRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "请求体不是有效 JSON")
+			return
+		}
+		order, err := s.updateStatus(id, req)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, os.ErrNotExist) {
+				code = http.StatusNotFound
+			}
+			writeError(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, order)
+	default:
 		writeError(w, http.StatusNotFound, "接口不存在")
-		return
 	}
+}
+
+func (s *Store) handleRefunds(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		status := strings.TrimSpace(r.URL.Query().Get("status"))
+		refunds := s.listRefunds(status)
+		writeJSON(w, http.StatusOK, refunds)
+	case http.MethodPost:
+		var req CreateRefundRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "请求体不是有效 JSON")
+			return
+		}
+		refund, err := s.createRefund(req)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, os.ErrNotExist) {
+				code = http.StatusNotFound
+			}
+			writeError(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, refund)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "仅支持 GET 或 POST")
+	}
+}
+
+func (s *Store) handleRefundByID(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPatch {
 		writeError(w, http.StatusMethodNotAllowed, "仅支持 PATCH")
 		return
 	}
-	var req UpdateStatusRequest
+	id := strings.TrimPrefix(r.URL.Path, "/api/refunds/")
+	id = strings.Trim(id, "/")
+	if id == "" {
+		writeError(w, http.StatusNotFound, "退款编号不能为空")
+		return
+	}
+	var req ProcessRefundRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求体不是有效 JSON")
 		return
 	}
-	order, err := s.updateStatus(parts[0], req)
+	refund, err := s.processRefund(id, req)
 	if err != nil {
 		code := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
@@ -203,16 +309,25 @@ func (s *Store) handleOrderByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, order)
+	writeJSON(w, http.StatusOK, refund)
 }
 
-func (s *Store) create(req CreateOrderRequest) (Order, error) {
+func (s *Store) handleTodayStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	stats := s.computeTodayStats()
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Store) create(req CreateOrderRequest) (OrderResponse, error) {
 	if err := validateOrder(req); err != nil {
-		return Order{}, err
+		return OrderResponse{}, err
 	}
 	pricing, err := calculatePrice(req)
 	if err != nil {
-		return Order{}, err
+		return OrderResponse{}, err
 	}
 
 	now := time.Now().Format(time.RFC3339)
@@ -240,29 +355,63 @@ func (s *Store) create(req CreateOrderRequest) (Order, error) {
 		UpdatedAt: now,
 	}
 	s.orders = append(s.orders, order)
-	return order, s.saveLocked()
+	if err := s.saveOrdersLocked(); err != nil {
+		return OrderResponse{}, err
+	}
+	return OrderResponse{Order: order, RefundStatus: "none"}, nil
 }
 
-func (s *Store) list(status string) []Order {
+func (s *Store) list(status string) []OrderResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	orders := make([]Order, 0)
+	refundMap := s.buildRefundMapLocked()
+
+	result := make([]OrderResponse, 0)
 	for _, order := range s.orders {
-		if status == "" || order.Status == status {
-			orders = append(orders, order)
+		if status != "" && order.Status != status {
+			continue
 		}
+		resp := OrderResponse{Order: order}
+		if rf, ok := refundMap[order.ID]; ok {
+			resp.RefundStatus = rf.Status
+			resp.RefundAmount = rf.Amount
+		} else {
+			resp.RefundStatus = "none"
+		}
+		result = append(result, resp)
 	}
-	sort.Slice(orders, func(i, j int) bool {
-		return orders[i].CreatedAt > orders[j].CreatedAt
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].CreatedAt > result[j].CreatedAt
 	})
-	return orders
+	return result
 }
 
-func (s *Store) updateStatus(id string, req UpdateStatusRequest) (Order, error) {
+func (s *Store) getOrderByID(id string) (OrderResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, order := range s.orders {
+		if order.ID != id {
+			continue
+		}
+		resp := OrderResponse{Order: order, RefundStatus: "none"}
+		for i := len(s.refunds) - 1; i >= 0; i-- {
+			if s.refunds[i].OrderID == id {
+				resp.RefundStatus = s.refunds[i].Status
+				resp.RefundAmount = s.refunds[i].Amount
+				break
+			}
+		}
+		return resp, nil
+	}
+	return OrderResponse{}, os.ErrNotExist
+}
+
+func (s *Store) updateStatus(id string, req UpdateStatusRequest) (OrderResponse, error) {
 	next := strings.TrimSpace(req.Status)
 	if next == "" {
-		return Order{}, errors.New("请选择要更新的状态")
+		return OrderResponse{}, errors.New("请选择要更新的状态")
 	}
 
 	s.mu.Lock()
@@ -273,7 +422,7 @@ func (s *Store) updateStatus(id string, req UpdateStatusRequest) (Order, error) 
 			continue
 		}
 		if !canMoveTo(s.orders[i].Status, next) {
-			return Order{}, fmt.Errorf("订单状态不能从%s更新为%s", s.orders[i].Status, next)
+			return OrderResponse{}, fmt.Errorf("订单状态不能从%s更新为%s", s.orders[i].Status, next)
 		}
 		now := time.Now().Format(time.RFC3339)
 		s.orders[i].Status = next
@@ -283,36 +432,196 @@ func (s *Store) updateStatus(id string, req UpdateStatusRequest) (Order, error) 
 			Note:      strings.TrimSpace(req.Note),
 			CreatedAt: now,
 		})
-		if err := s.saveLocked(); err != nil {
-			return Order{}, err
+		if err := s.saveOrdersLocked(); err != nil {
+			return OrderResponse{}, err
 		}
-		return s.orders[i], nil
+		resp := OrderResponse{Order: s.orders[i], RefundStatus: "none"}
+		for j := len(s.refunds) - 1; j >= 0; j-- {
+			if s.refunds[j].OrderID == id {
+				resp.RefundStatus = s.refunds[j].Status
+				resp.RefundAmount = s.refunds[j].Amount
+				break
+			}
+		}
+		return resp, nil
 	}
-	return Order{}, os.ErrNotExist
+	return OrderResponse{}, os.ErrNotExist
+}
+
+func (s *Store) createRefund(req CreateRefundRequest) (Refund, error) {
+	orderID := strings.TrimSpace(req.OrderID)
+	reason := strings.TrimSpace(req.Reason)
+	if orderID == "" {
+		return Refund{}, errors.New("订单编号不能为空")
+	}
+	if reason == "" {
+		return Refund{}, errors.New("退款原因不能为空")
+	}
+	if req.Amount <= 0 {
+		return Refund{}, errors.New("退款金额必须大于 0")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var targetOrder *Order
+	for i := range s.orders {
+		if s.orders[i].ID == orderID {
+			targetOrder = &s.orders[i]
+			break
+		}
+	}
+	if targetOrder == nil {
+		return Refund{}, os.ErrNotExist
+	}
+	if targetOrder.Status != "已完成" {
+		return Refund{}, errors.New("只有已完成的订单才能申请退款")
+	}
+	if round2(req.Amount) > targetOrder.Pricing.TotalAmount {
+		return Refund{}, fmt.Errorf("退款金额不能超过订单金额 ¥%.2f", targetOrder.Pricing.TotalAmount)
+	}
+	for _, rf := range s.refunds {
+		if rf.OrderID == orderID && rf.Status == "待处理" {
+			return Refund{}, errors.New("该订单已存在待处理的退款申请")
+		}
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	s.nextRefundID++
+	refund := Refund{
+		ID:        fmt.Sprintf("RF%06d", s.nextRefundID),
+		OrderID:   orderID,
+		Amount:    round2(req.Amount),
+		Reason:    reason,
+		Status:    "待处理",
+		CreatedAt: now,
+	}
+	s.refunds = append(s.refunds, refund)
+	if err := s.saveRefundsLocked(); err != nil {
+		return Refund{}, err
+	}
+	return refund, nil
+}
+
+func (s *Store) listRefunds(status string) []Refund {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	result := make([]Refund, 0)
+	for _, rf := range s.refunds {
+		if status != "" && rf.Status != status {
+			continue
+		}
+		result = append(result, rf)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].CreatedAt > result[j].CreatedAt
+	})
+	return result
+}
+
+func (s *Store) processRefund(id string, req ProcessRefundRequest) (Refund, error) {
+	newStatus := strings.TrimSpace(req.Status)
+	if newStatus != "已确认" && newStatus != "已驳回" {
+		return Refund{}, errors.New("退款状态只能更新为已确认或已驳回")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.refunds {
+		if s.refunds[i].ID != id {
+			continue
+		}
+		if s.refunds[i].Status != "待处理" {
+			return Refund{}, errors.New("该退款申请已处理，无法再次操作")
+		}
+		now := time.Now().Format(time.RFC3339)
+		s.refunds[i].Status = newStatus
+		s.refunds[i].ProcessedAt = now
+		s.refunds[i].ProcessNote = strings.TrimSpace(req.Note)
+		if err := s.saveRefundsLocked(); err != nil {
+			return Refund{}, err
+		}
+		return s.refunds[i], nil
+	}
+	return Refund{}, os.ErrNotExist
+}
+
+func (s *Store) computeTodayStats() TodayStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	today := time.Now().Format("2006-01-02")
+	var orderCount int
+	var totalIncome float64
+	for _, order := range s.orders {
+		if strings.HasPrefix(order.CreatedAt, today) {
+			orderCount++
+		}
+		if order.Status == "已完成" {
+			completedToday := false
+			for _, sl := range order.StatusLogs {
+				if sl.Status == "已完成" && strings.HasPrefix(sl.CreatedAt, today) {
+					completedToday = true
+					break
+				}
+			}
+			if completedToday {
+				totalIncome += order.Pricing.TotalAmount
+			}
+		}
+	}
+
+	var refundDeduction float64
+	for _, rf := range s.refunds {
+		if rf.Status == "已确认" && rf.ProcessedAt != "" && strings.HasPrefix(rf.ProcessedAt, today) {
+			refundDeduction += rf.Amount
+		}
+	}
+
+	totalIncome = round2(totalIncome)
+	refundDeduction = round2(refundDeduction)
+	return TodayStats{
+		OrderCount:      orderCount,
+		TotalIncome:     totalIncome,
+		RefundDeduction: refundDeduction,
+		NetIncome:       round2(totalIncome - refundDeduction),
+	}
+}
+
+func (s *Store) buildRefundMapLocked() map[string]Refund {
+	m := make(map[string]Refund)
+	for _, rf := range s.refunds {
+		existing, ok := m[rf.OrderID]
+		if !ok || rf.CreatedAt > existing.CreatedAt {
+			m[rf.OrderID] = rf
+		}
+	}
+	return m
 }
 
 func (s *Store) load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(dataFile), 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(dataFile)
+
+	data, err := os.ReadFile(ordersFile)
 	if errors.Is(err, os.ErrNotExist) {
 		s.orders = []Order{}
 		s.nextID = 0
-		return s.saveLocked()
-	}
-	if err != nil {
+		if err := s.saveOrdersLocked(); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
-	}
-	if len(strings.TrimSpace(string(data))) == 0 {
+	} else if len(strings.TrimSpace(string(data))) == 0 {
 		s.orders = []Order{}
 		s.nextID = 0
-		return nil
-	}
-	if err := json.Unmarshal(data, &s.orders); err != nil {
+	} else if err := json.Unmarshal(data, &s.orders); err != nil {
 		return err
 	}
 	for _, order := range s.orders {
@@ -321,15 +630,46 @@ func (s *Store) load() error {
 			s.nextID = n
 		}
 	}
+
+	rData, err := os.ReadFile(refundsFile)
+	if errors.Is(err, os.ErrNotExist) {
+		s.refunds = []Refund{}
+		s.nextRefundID = 0
+		if err := s.saveRefundsLocked(); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if len(strings.TrimSpace(string(rData))) == 0 {
+		s.refunds = []Refund{}
+		s.nextRefundID = 0
+	} else if err := json.Unmarshal(rData, &s.refunds); err != nil {
+		return err
+	}
+	for _, rf := range s.refunds {
+		var n int
+		if _, err := fmt.Sscanf(rf.ID, "RF%06d", &n); err == nil && n > s.nextRefundID {
+			s.nextRefundID = n
+		}
+	}
+
 	return nil
 }
 
-func (s *Store) saveLocked() error {
+func (s *Store) saveOrdersLocked() error {
 	data, err := json.MarshalIndent(s.orders, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dataFile, data, 0644)
+	return os.WriteFile(ordersFile, data, 0644)
+}
+
+func (s *Store) saveRefundsLocked() error {
+	data, err := json.MarshalIndent(s.refunds, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(refundsFile, data, 0644)
 }
 
 func validateOrder(req CreateOrderRequest) error {

@@ -1,7 +1,9 @@
 const state = {
   rules: null,
   orders: [],
+  refunds: [],
   filter: "",
+  refundFilter: "",
 };
 
 const statuses = ["", "待收件", "已收件", "洗涤中", "待配送", "已完成", "已取消"];
@@ -13,6 +15,7 @@ const nextStatus = {
   已完成: [],
   已取消: [],
 };
+const refundStatuses = ["", "待处理", "已确认", "已驳回"];
 
 const form = document.querySelector("#orderForm");
 const itemList = document.querySelector("#itemList");
@@ -22,19 +25,37 @@ const formMessage = document.querySelector("#formMessage");
 const ordersBox = document.querySelector("#orders");
 const filters = document.querySelector("#filters");
 const todayCount = document.querySelector("#todayCount");
+const todayIncome = document.querySelector("#todayIncome");
+const todayRefund = document.querySelector("#todayRefund");
 const ruleText = document.querySelector("#ruleText");
+const refundList = document.querySelector("#refundList");
+const refundFilters = document.querySelector("#refundFilters");
+const refundModal = document.querySelector("#refundModal");
+const refundForm = document.querySelector("#refundForm");
+const refundMessage = document.querySelector("#refundMessage");
+const rfOrderId = document.querySelector("#rfOrderId");
+const rfCustomer = document.querySelector("#rfCustomer");
+const rfOrderAmount = document.querySelector("#rfOrderAmount");
+const rfAmount = document.querySelector("#rfAmount");
+const rfReason = document.querySelector("#rfReason");
 
 async function boot() {
   state.rules = await api("/api/rules");
   renderRules();
   renderFilters();
-  await loadOrders();
+  renderRefundFilters();
+  await Promise.all([loadOrders(), loadRefunds(), loadTodayStats()]);
   form.addEventListener("input", renderPrice);
   form.addEventListener("submit", createOrder);
+  refundForm.addEventListener("submit", submitRefund);
   document.querySelector("#resetBtn").addEventListener("click", () => {
     form.reset();
     renderPrice();
     setMessage("");
+  });
+  document.querySelector("#closeRefundModal").addEventListener("click", closeRefundModal);
+  refundModal.addEventListener("click", (e) => {
+    if (e.target === refundModal) closeRefundModal();
   });
 }
 
@@ -84,10 +105,45 @@ function renderFilters() {
   });
 }
 
+function renderRefundFilters() {
+  refundFilters.innerHTML = refundStatuses
+    .map((status) => {
+      const label = status || "全部";
+      return `<button class="filter ${state.refundFilter === status ? "active" : ""}" data-status="${status}" type="button">${label}</button>`;
+    })
+    .join("");
+  refundFilters.querySelectorAll("button").forEach((button) => {
+    button.addEventListener("click", async () => {
+      state.refundFilter = button.dataset.status;
+      renderRefundFilters();
+      await loadRefunds();
+    });
+  });
+}
+
 async function loadOrders() {
   const suffix = state.filter ? `?status=${encodeURIComponent(state.filter)}` : "";
   state.orders = await api(`/api/orders${suffix}`);
   renderOrders();
+}
+
+async function loadRefunds() {
+  const suffix = state.refundFilter ? `?status=${encodeURIComponent(state.refundFilter)}` : "";
+  state.refunds = await api(`/api/refunds${suffix}`);
+  renderRefundList();
+}
+
+async function loadTodayStats() {
+  try {
+    const stats = await api("/api/stats/today");
+    todayCount.textContent = stats.orderCount;
+    todayIncome.textContent = `¥${money(stats.totalIncome)}`;
+    todayRefund.textContent = stats.refundDeduction > 0 ? `-¥${money(stats.refundDeduction)}` : "-¥0.00";
+  } catch {
+    todayCount.textContent = "0";
+    todayIncome.textContent = "¥0.00";
+    todayRefund.textContent = "-¥0.00";
+  }
 }
 
 function readForm() {
@@ -149,7 +205,7 @@ async function createOrder(event) {
     });
     renderPrice();
     setMessage("订单已创建", true);
-    await loadOrders();
+    await Promise.all([loadOrders(), loadTodayStats()]);
   } catch (error) {
     setMessage(error.message);
   }
@@ -161,16 +217,59 @@ async function updateStatus(id, status) {
       method: "PATCH",
       body: JSON.stringify({ status, note: `前台更新为${status}` }),
     });
-    await loadOrders();
+    await Promise.all([loadOrders(), loadTodayStats()]);
   } catch (error) {
     setMessage(error.message);
   }
 }
 
-function renderOrders() {
-  const today = new Date().toISOString().slice(0, 10);
-  todayCount.textContent = state.orders.filter((order) => order.createdAt.slice(0, 10) === today).length;
+function openRefundModal(order) {
+  rfOrderId.value = order.id;
+  rfCustomer.value = order.customerName;
+  rfOrderAmount.value = `¥${money(order.pricing.totalAmount)}`;
+  rfAmount.value = "";
+  rfAmount.max = order.pricing.totalAmount;
+  rfReason.value = "";
+  setRefundMessage("");
+  refundModal.hidden = false;
+}
 
+function closeRefundModal() {
+  refundModal.hidden = true;
+}
+
+async function submitRefund(event) {
+  event.preventDefault();
+  setRefundMessage("");
+  try {
+    await api("/api/refunds", {
+      method: "POST",
+      body: JSON.stringify({
+        orderId: rfOrderId.value,
+        amount: Number(rfAmount.value),
+        reason: rfReason.value.trim(),
+      }),
+    });
+    closeRefundModal();
+    await Promise.all([loadOrders(), loadRefunds(), loadTodayStats()]);
+  } catch (error) {
+    setRefundMessage(error.message);
+  }
+}
+
+async function processRefund(id, newStatus) {
+  try {
+    await api(`/api/refunds/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: newStatus, note: `管理员${newStatus === "已确认" ? "确认退款" : "驳回退款"}` }),
+    });
+    await Promise.all([loadOrders(), loadRefunds(), loadTodayStats()]);
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+function renderOrders() {
   if (state.orders.length === 0) {
     ordersBox.innerHTML = `<div class="empty">暂无订单</div>`;
     return;
@@ -182,14 +281,32 @@ function renderOrders() {
       const actions = (nextStatus[order.status] || [])
         .map((status) => `<button class="status-btn ${status === "已取消" ? "cancel" : ""}" data-id="${order.id}" data-status="${status}" type="button">${status}</button>`)
         .join("");
+
+      let refundBadge = "";
+      if (order.refundStatus === "待处理") {
+        refundBadge = `<span class="badge badge-refund-pending">退款中</span>`;
+      } else if (order.refundStatus === "已确认") {
+        refundBadge = `<span class="badge badge-refund-confirmed">已退款 ¥${money(order.refundAmount)}</span>`;
+      } else if (order.refundStatus === "已驳回") {
+        refundBadge = `<span class="badge badge-refund-rejected">退款驳回</span>`;
+      }
+
+      const refundBtn =
+        order.status === "已完成" && order.refundStatus !== "待处理"
+          ? `<button class="status-btn refund-btn" data-id="${order.id}" type="button">申请退款</button>`
+          : "";
+
       return `
-        <article class="order-card">
+        <article class="order-card ${order.refundStatus === "待处理" ? "has-refund-pending" : ""}">
           <div class="order-head">
             <div>
               <strong>${order.customerName}</strong>
               <div class="order-id">${order.id} · ${timeText(order.createdAt)}</div>
             </div>
-            <span class="badge">${order.status}</span>
+            <div class="badge-group">
+              <span class="badge">${order.status}</span>
+              ${refundBadge}
+            </div>
           </div>
           <div class="order-main">
             <div>${order.phone} · ${order.address}</div>
@@ -197,7 +314,7 @@ function renderOrders() {
             <div>距离 ${order.distanceKm} 公里 · ${order.paymentMethod}${order.rush ? " · 加急" : ""}</div>
           </div>
           <div class="order-foot">
-            <div class="actions">${actions || "<span class='order-id'>无可执行状态</span>"}</div>
+            <div class="actions">${actions || ""}${refundBtn}</div>
             <div class="money">¥${money(order.pricing.totalAmount)}</div>
           </div>
         </article>
@@ -205,14 +322,83 @@ function renderOrders() {
     })
     .join("");
 
-  ordersBox.querySelectorAll(".status-btn").forEach((button) => {
+  ordersBox.querySelectorAll(".status-btn:not(.refund-btn)").forEach((button) => {
     button.addEventListener("click", () => updateStatus(button.dataset.id, button.dataset.status));
+  });
+
+  ordersBox.querySelectorAll(".refund-btn").forEach((button) => {
+    button.addEventListener("click", () => {
+      const order = state.orders.find((o) => o.id === button.dataset.id);
+      if (order) openRefundModal(order);
+    });
+  });
+}
+
+function renderRefundList() {
+  if (state.refunds.length === 0) {
+    refundList.innerHTML = `<div class="empty">暂无退款记录</div>`;
+    return;
+  }
+
+  refundList.innerHTML = state.refunds
+    .map((rf) => {
+      const order = state.orders.find((o) => o.id === rf.orderId);
+      const customerName = order ? order.customerName : rf.orderId;
+      const orderAmount = order ? `¥${money(order.pricing.totalAmount)}` : "-";
+      const statusClass =
+        rf.status === "待处理"
+          ? "badge-refund-pending"
+          : rf.status === "已确认"
+          ? "badge-refund-confirmed"
+          : "badge-refund-rejected";
+
+      const actions =
+        rf.status === "待处理"
+          ? `
+            <button class="status-btn refund-approve" data-id="${rf.id}" type="button">确认退款</button>
+            <button class="status-btn cancel refund-reject" data-id="${rf.id}" type="button">驳回</button>
+          `
+          : "";
+
+      return `
+        <div class="refund-card">
+          <div class="refund-head">
+            <div>
+              <strong>${customerName}</strong>
+              <div class="order-id">${rf.id} · 关联订单 ${rf.orderId} · ${timeText(rf.createdAt)}</div>
+            </div>
+            <span class="badge ${statusClass}">${rf.status}</span>
+          </div>
+          <div class="refund-main">
+            <div>退款金额：<strong class="refund-amount">¥${money(rf.amount)}</strong>（原单 ${orderAmount}）</div>
+            <div>退款原因：${rf.reason}</div>
+            ${rf.processNote ? `<div>处理备注：${rf.processNote}</div>` : ""}
+            ${rf.processedAt ? `<div class="order-id">处理时间：${timeText(rf.processedAt)}</div>` : ""}
+          </div>
+          <div class="refund-foot">
+            <div class="actions">${actions}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  refundList.querySelectorAll(".refund-approve").forEach((button) => {
+    button.addEventListener("click", () => processRefund(button.dataset.id, "已确认"));
+  });
+  refundList.querySelectorAll(".refund-reject").forEach((button) => {
+    button.addEventListener("click", () => processRefund(button.dataset.id, "已驳回"));
   });
 }
 
 function setMessage(text, ok = false) {
   formMessage.textContent = text;
   formMessage.classList.toggle("ok", ok);
+}
+
+function setRefundMessage(text, ok = false) {
+  refundMessage.textContent = text;
+  refundMessage.classList.toggle("ok", ok);
 }
 
 function money(value) {

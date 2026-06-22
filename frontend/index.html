@@ -12,9 +12,19 @@
         <h1>商用洗涤收送计价</h1>
         <p>收件录入、计价确认、状态处理和历史回显</p>
       </div>
-      <div class="summary">
-        <span>今日订单</span>
-        <strong id="todayCount">0</strong>
+      <div class="summary-group">
+        <div class="summary">
+          <span>今日订单</span>
+          <strong id="todayCount">0</strong>
+        </div>
+        <div class="summary">
+          <span>今日收入</span>
+          <strong id="todayIncome">¥0.00</strong>
+        </div>
+        <div class="summary summary-warn">
+          <span>退款扣减</span>
+          <strong id="todayRefund">-¥0.00</strong>
+        </div>
       </div>
     </header>
 
@@ -88,6 +98,49 @@
         <div id="orders" class="orders"></div>
       </section>
     </main>
+
+    <section class="panel refund-panel">
+      <div class="section-title">
+        <h2>退款管理</h2>
+        <div class="filters" id="refundFilters"></div>
+      </div>
+      <div id="refundList" class="refund-list"></div>
+    </section>
+
+    <div id="refundModal" class="modal-overlay" hidden>
+      <div class="modal">
+        <div class="section-title">
+          <h2>申请退款</h2>
+          <button id="closeRefundModal" type="button" class="modal-close">&times;</button>
+        </div>
+        <form id="refundForm">
+          <div class="field-grid">
+            <label>
+              订单编号
+              <input id="rfOrderId" name="orderId" readonly />
+            </label>
+            <label>
+              客户姓名
+              <input id="rfCustomer" readonly />
+            </label>
+            <label>
+              订单金额
+              <input id="rfOrderAmount" readonly />
+            </label>
+            <label>
+              退款金额
+              <input id="rfAmount" name="amount" type="number" step="0.01" min="0.01" required placeholder="不超过订单金额" />
+            </label>
+            <label class="wide">
+              退款原因
+              <textarea id="rfReason" name="reason" rows="3" maxlength="500" required placeholder="请填写退款原因"></textarea>
+            </label>
+          </div>
+          <p id="refundMessage" class="message" aria-live="polite"></p>
+          <button class="primary" type="submit">提交退款申请</button>
+        </form>
+      </div>
+    </div>
 
     <script src="./app.js"></script>
   </body>

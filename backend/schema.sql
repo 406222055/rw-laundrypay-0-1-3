@@ -60,3 +60,19 @@ INSERT INTO laundry_price_items (code, name, unit_price, unit, enabled) VALUES
   ('bedding', '四件套清洗', 45.00, '套', TRUE),
   ('curtain', '窗帘清洗', 16.00, '公斤', TRUE),
   ('shoe', '鞋靴护理', 39.00, '双', TRUE);
+
+CREATE TABLE laundry_refunds (
+  id VARCHAR(16) PRIMARY KEY,
+  order_id VARCHAR(16) NOT NULL,
+  amount DECIMAL(10,2) NOT NULL CHECK (amount > 0),
+  reason VARCHAR(500) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT '待处理',
+  created_at TIMESTAMP NOT NULL,
+  processed_at TIMESTAMP,
+  process_note VARCHAR(200),
+  CONSTRAINT fk_laundry_refunds_order FOREIGN KEY (order_id) REFERENCES laundry_orders(id),
+  CONSTRAINT chk_laundry_refunds_status CHECK (status IN ('待处理', '已确认', '已驳回'))
+);
+
+CREATE INDEX idx_laundry_refunds_order_id ON laundry_refunds(order_id);
+CREATE INDEX idx_laundry_refunds_status ON laundry_refunds(status);

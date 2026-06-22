@@ -26,6 +26,7 @@ const formMessage = document.querySelector("#formMessage");
 const ordersBox = document.querySelector("#orders");
 const filters = document.querySelector("#filters");
 const todayCount = document.querySelector("#todayCount");
+const todayGross = document.querySelector("#todayGross");
 const todayIncome = document.querySelector("#todayIncome");
 const todayRefund = document.querySelector("#todayRefund");
 const todayPending = document.querySelector("#todayPending");
@@ -145,11 +146,13 @@ async function loadTodayStats() {
   try {
     const stats = await api("/api/stats/today");
     todayCount.textContent = stats.orderCount;
-    todayIncome.textContent = `¥${money(stats.totalIncome)}`;
+    todayGross.textContent = `¥${money(stats.totalIncome)}`;
+    todayIncome.textContent = `¥${money(stats.netIncome)}`;
     todayRefund.textContent = stats.refundDeduction > 0 ? `-¥${money(stats.refundDeduction)}` : "-¥0.00";
     todayPending.textContent = stats.pendingRefund > 0 ? `¥${money(stats.pendingRefund)}` : "¥0.00";
   } catch {
     todayCount.textContent = "0";
+    todayGross.textContent = "¥0.00";
     todayIncome.textContent = "¥0.00";
     todayRefund.textContent = "-¥0.00";
     todayPending.textContent = "¥0.00";

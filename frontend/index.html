@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>商用洗涤收送计价系统</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>商用洗涤收送计价</h1>
+        <p>收件录入、计价确认、状态处理和历史回显</p>
+      </div>
+      <div class="summary">
+        <span>今日订单</span>
+        <strong id="todayCount">0</strong>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel form-panel">
+        <div class="section-title">
+          <h2>新建收送订单</h2>
+          <button id="resetBtn" type="button">清空</button>
+        </div>
+
+        <form id="orderForm">
+          <div class="field-grid">
+            <label>
+              客户姓名
+              <input name="customerName" maxlength="30" placeholder="例如：王经理" required />
+            </label>
+            <label>
+              联系电话
+              <input name="phone" maxlength="30" placeholder="例如：13800000000" required />
+            </label>
+            <label class="wide">
+              收送地址
+              <input name="address" maxlength="120" placeholder="例如：星河商业中心 A 座 1208" required />
+            </label>
+            <label>
+              收送距离（公里）
+              <input name="distanceKm" type="number" step="0.1" min="0.1" max="30" value="3" required />
+            </label>
+            <label>
+              付款方式
+              <select name="paymentMethod" required>
+                <option value="月结">月结</option>
+                <option value="到付">到付</option>
+                <option value="预付">预付</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="switch-row">
+            <label class="checkline">
+              <input name="rush" type="checkbox" />
+              加急处理
+            </label>
+            <span id="ruleText"></span>
+          </div>
+
+          <div class="section-title item-title">
+            <h2>洗涤项目</h2>
+            <span>数量为 0 的项目不会提交</span>
+          </div>
+          <div id="itemList" class="items"></div>
+
+          <div class="price-box">
+            <div id="priceLines"></div>
+            <div class="price-total">
+              <span>预计应收</span>
+              <strong id="totalAmount">¥0.00</strong>
+            </div>
+          </div>
+
+          <p id="formMessage" class="message" aria-live="polite"></p>
+          <button class="primary" type="submit">创建订单</button>
+        </form>
+      </section>
+
+      <section class="panel list-panel">
+        <div class="section-title">
+          <h2>订单处理</h2>
+          <div class="filters" id="filters"></div>
+        </div>
+        <div id="orders" class="orders"></div>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
